@@ -14,12 +14,16 @@ from worker_manual import process_sample_manually
 logger = logging.getLogger(__name__)
 
 def get_sqs_client():
-    """Get SQS client configured for LocalStack."""
+    """Get SQS client.
+
+    Credentials are resolved by the default boto3 chain, which picks up the
+    EC2 instance profile / ECS task role in deployed environments. Do not pass
+    aws_access_key_id/aws_secret_access_key here: explicit args take priority
+    over the attached role and will break auth if they are stale or unset.
+    """
     return boto3.client(
         'sqs',
         region_name=os.environ.get('AWS_REGION', 'us-east-1'),
-        aws_access_key_id=os.environ.get('AWS_ACCESS_KEY_ID', 'test'),
-        aws_secret_access_key=os.environ.get('AWS_SECRET_ACCESS_KEY', 'test'),
         # endpoint_url=os.environ.get('AWS_ENDPOINT_URL', 'http://localstack:4566')
     )
 
