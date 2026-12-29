@@ -136,7 +136,7 @@ def annotate(decoded_token):
                 status="error",
                 metadata={"job_id": job_id, "reason": "s3_upload_failed", "error": str(e)}
             )
-            return jsonify({"error": "S3 upload failed", "details": str(e)}), 500
+            return jsonify({"error": "The file could not be saved. Please try again."}), 500
 
     # create SampleAnnotation instance
     annot = SampleAnnotation(

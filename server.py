@@ -1,14 +1,14 @@
 import os
 import sys
 from datetime import datetime
-from flask import Flask, request, render_template, redirect, url_for, flash
+from flask import Flask, jsonify, request, render_template, redirect, url_for, flash
 from flask_cors import CORS
 from flask_admin import Admin
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from utilities.auth_utility import hash_password,verify_password
-from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
 from flask_session import Session
+from werkzeug.middleware.proxy_fix import ProxyFix
+from utilities.rate_limit import limiter, limit_failed_logins
 
 
 
@@ -27,21 +27,20 @@ except ImportError:
 # config from env
 SQL_URI = os.environ.get("SQL_URI", "sqlite:///test.db")
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "sqlite:///test.db")
-# Auto-generate SECRET_KEY if not provided
 SECRET_KEY = os.environ.get("SECRET_KEY")
 if not SECRET_KEY:
-    import secrets
-    SECRET_KEY = secrets.token_hex(32)
-    print(f"Generated SECRET_KEY for this session: {SECRET_KEY[:10]}...")
+    raise RuntimeError("SECRET_KEY is not set. Add a long random value to .env.")
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["1000 per day", "200 per hour"])
-
 
 def create_app():
     app = Flask(__name__, template_folder="templates")
+    # Take the client address from the last X-Forwarded-For entry, the one nginx adds.
+    # Callers could fake it by skipping nginx, so docker-compose.yml opens the port to
+    # this machine only.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=0)
     # keep the simple CORS config as before
     CORS(app, origins=[FRONTEND_URL])
 
@@ -49,6 +48,8 @@ def create_app():
     app.config["SECRET_KEY"] = SECRET_KEY
     app.config["SQLALCHEMY_DATABASE_URI"] = SQL_URI
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    # The database closes idle connections, so check each one before use
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True, "pool_recycle": 300}
     
     # Session configuration for better debugging
     app.config['SESSION_COOKIE_HTTPONLY'] = True
@@ -63,14 +64,17 @@ def create_app():
     
     
 
-    # init optional limiter
-    if limiter:
-        try:
-            limiter.init_app(app)
-            # Exempt OPTIONS requests from rate limiting
-            limiter.request_filter(lambda: request.method == 'OPTIONS')
-        except Exception:
-            pass
+    limiter.init_app(app)
+    # Exempt OPTIONS requests from rate limiting
+    limiter.request_filter(lambda: request.method == 'OPTIONS')
+    # The admin page polls this every 5 seconds, more often than the hourly limit allows
+    limiter.request_filter(lambda: request.path == '/admin/modelprocessing/status-api')
+
+    @app.errorhandler(429)
+    def too_many_requests(error):
+        if request.path.startswith('/api/'):
+            return jsonify({'message': 'Too many requests. Please try again later.'}), 429
+        return error
 
     # initialize DB
     db.init_app(app)
@@ -173,6 +177,7 @@ def create_app():
 
     # ----------------- ADMIN LOGIN -----------------
     @app.route("/admin/login", methods=["GET", "POST"])
+    @limit_failed_logins(lambda response: response.status_code == 200)  # Success redirects
     def admin_login():
         if current_user.is_authenticated and current_user.role == UserRole.ADMIN:
             return redirect("/admin")
@@ -220,76 +225,46 @@ def create_app():
     
     # Processing routes now handled by admin_views.py - no separate blueprint needed
  
-    # Health check endpoint for background processes
+    # Status of background jobs (admins only)
     @app.route('/health/background-processes')
+    @login_required
     def background_processes_health():
+        if current_user.role != UserRole.ADMIN:
+            return {'error': 'Unauthorized'}, 403
+
         try:
-            import subprocess
-            result = subprocess.run([
-                sys.executable, 'process_monitor.py', 'status'
-            ], capture_output=True, text=True, cwd=os.path.dirname(__file__))
-            
+            from process_monitor import get_background_processes
             return {
                 'status': 'ok',
-                'background_processes': result.stdout.strip(),
+                'background_processes': [
+                    {'pid': proc['pid'], 'age_minutes': round(proc['age_minutes'], 1)}
+                    for proc in get_background_processes()
+                ],
                 'timestamp': datetime.utcnow().isoformat()
             }
-        except Exception as e:
-            return {
-                'status': 'error',
-                'error': str(e),
-                'timestamp': datetime.utcnow().isoformat()
-            }
+        except Exception:
+            app.logger.exception("Background process check failed")
+            return {'status': 'error', 'error': 'Could not check background processes'}, 500
 
     # Manual cleanup endpoint for stuck processing samples
     @app.route('/admin/cleanup-stuck-samples', methods=['POST'])
     @login_required
     def cleanup_stuck_samples():
-        if not (current_user.is_authenticated and current_user.role == UserRole.ADMIN):
+        if current_user.role != UserRole.ADMIN:
             return {'error': 'Unauthorized'}, 403
         
         try:
-            import subprocess
-            result = subprocess.run([
-                sys.executable, 'background_processor.py', 'cleanup'
-            ], capture_output=True, text=True, cwd=os.path.dirname(__file__))
-            
-            if result.returncode == 0:
-                # Parse the output to extract the reset count
-                output = result.stdout.strip()
-                print(f"Cleanup output: {output}")
-                
-                # Try to extract number from output like "Reset 3 stuck processing samples"
-                try:
-                    # Look for a number in the output
-                    import re
-                    match = re.search(r'Reset (\d+) stuck', output)
-                    if match:
-                        reset_count = int(match.group(1))
-                    else:
-                        reset_count = 0
-                except:
-                    reset_count = 0
-                
-                return {
-                    'status': 'success',
-                    'message': output or f'Reset {reset_count} stuck processing samples',
-                    'reset_count': reset_count
-                }
-            else:
-                error_msg = result.stderr.strip() or "Unknown error"
-                print(f"Cleanup failed: {error_msg}")
-                return {
-                    'status': 'error',
-                    'message': f'Cleanup failed: {error_msg}'
-                }, 500
-                
-        except Exception as e:
-            print(f"Cleanup endpoint error: {e}")
+            from worker_manual import reset_stuck_samples, STUCK_AFTER_MINUTES
+            reset_count = reset_stuck_samples()
             return {
-                'status': 'error',
-                'message': str(e)
-            }, 500
+                'status': 'success',
+                'message': f'Reset {reset_count} samples that were processing for over {STUCK_AFTER_MINUTES} minutes',
+                'reset_count': reset_count
+            }
+        except Exception:
+            # The detail goes to the server log only, never to the browser
+            app.logger.exception("Stuck sample cleanup failed")
+            return {'status': 'error', 'message': 'Check the server log for details'}, 500
 
     return app
 

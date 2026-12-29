@@ -159,19 +159,14 @@ def load_image_from_request():
         # Load from uploaded file using a temporary file instead of .read()
         logger.info("load_image_from_request: Loading from uploaded file")
         img_file = request.files['image']
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".img") as tmp:
-            img_file.save(tmp.name)
-            tmp_path = tmp.name
+        # The folder and the image in it are always deleted, even after an error
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, "image.img")
+            img_file.save(tmp_path)
 
-        # Decode directly from disk (low memory)
-        image = cv2.imread(tmp_path, cv2.IMREAD_COLOR)
+            # Decode directly from disk (low memory)
+            image = cv2.imread(tmp_path, cv2.IMREAD_COLOR)
         logger.info(f"load_image_from_request: Image loaded from file, shape: {image.shape if image is not None else 'None'}")
-
-        # Clean up temp file
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
 
         return image
 
@@ -182,26 +177,22 @@ def load_image_from_request():
             logger.info(f"load_image_from_request: S3 key: {s3_object_key}")
 
             from utilities.aws_utility import s3_client, S3_BUCKET_NAME
-            import os
 
             # Extract file extension from S3 key (fallback to .img)
             _, ext = os.path.splitext(s3_object_key)
             suffix = ext if ext else ".img"
 
-            # Stream S3 file directly to temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                s3_client.download_fileobj(Bucket=S3_BUCKET_NAME, Key=s3_object_key, Fileobj=tmp)
-                tmp_path = tmp.name
+            # The folder and the image in it are always deleted, even after an error
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = os.path.join(tmp_dir, "image" + suffix)
 
-            # Decode directly from disk (OpenCV handles many formats natively)
-            image = cv2.imread(tmp_path, cv2.IMREAD_COLOR)
+                # Stream S3 file directly to temporary file
+                with open(tmp_path, "wb") as tmp:
+                    s3_client.download_fileobj(Bucket=S3_BUCKET_NAME, Key=s3_object_key, Fileobj=tmp)
+
+                # Decode directly from disk (OpenCV handles many formats natively)
+                image = cv2.imread(tmp_path, cv2.IMREAD_COLOR)
             logger.info(f"load_image_from_request: Image loaded from S3, shape: {image.shape if image is not None else 'None'}")
-
-            # Clean up temp file
-            try:
-                os.unlink(tmp_path)
-            except Exception as e:
-                logger.warning(f"Failed to delete temp file {tmp_path}: {e}")
 
             return image
 

@@ -23,6 +23,7 @@ scipy
 scikit-learn
 opencv-python-headless
 Pillow
+pillow-heif
 psutil
 python-dotenv
 # # Production task queue with SQS

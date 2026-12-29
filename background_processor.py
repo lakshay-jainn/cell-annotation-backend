@@ -9,6 +9,7 @@ import os
 import logging
 import signal
 import atexit
+import tempfile
 
 # Add the current directory to Python path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +22,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('/tmp/background_processor.log'),  # Log to file in production
+        logging.FileHandler(os.path.join(tempfile.gettempdir(), 'background_processor.log')),  # Log to file in production
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -35,119 +36,52 @@ def signal_handler(signum, frame):
 signal.signal(signal.SIGTERM, signal_handler)
 signal.signal(signal.SIGINT, signal_handler)
 
-def setup_database():
-    """Set up database connection for background processing using SQLAlchemy directly."""
-    try:
-        import os
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import sessionmaker, scoped_session
-        
-        # Get database URI from environment
-        SQL_URI = os.environ.get("SQL_URI", "sqlite:///test.db")
-        
-        # Configure SQLAlchemy directly
-        engine = create_engine(SQL_URI)
-        SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        
-        # Note: Tables are assumed to be created by the main Flask app
-        # We don't create them here to avoid conflicts
-        
-        # Return the session
-        return SessionLocal()
-        
-    except Exception as e:
-        logger.error(f"Failed to setup database: {e}")
-        import traceback
-        logger.error(f"Traceback: {traceback.format_exc()}")
-        return None
+def create_job_app():
+    """
+    Minimal app: just the database. Jobs must not import server.py, which loads
+    the whole web app and its image libraries into memory a second time.
+    """
+    from flask import Flask
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("SQL_URI", "sqlite:///test.db")
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True, "pool_recycle": 300}
+    db.init_app(app)
+    return app
 
 def process_sample(sample_id):
-    """Process a single sample in the background."""
-    session = None
+    """Process a single sample that the admin page has already claimed."""
     try:
         logger.info(f"Starting background processing for sample: {sample_id}")
 
-        # Set up Flask app context
-        from server import create_app
-        app = create_app()
+        app = create_job_app()
         
         with app.app_context():
-            # Setup database connection
-            session = setup_database()
-            if not session:
-                logger.error("Failed to setup database connection")
-                return False
-
-            # Import processing function
             from worker_manual import process_sample_manually
+            result = process_sample_manually(sample_id, claimed=True)
 
-            # Update sample status to processing
-            from db.models import Sample
-            from datetime import datetime
-            sample = session.query(Sample).filter_by(job_id=sample_id).first()
-            if not sample:
-                logger.error(f"Sample {sample_id} not found")
-                return False
-
-            sample.inference_status = 'processing'
-            sample.updated_at = datetime.utcnow()
-            session.commit()
-
-            # Process the sample
-            result = process_sample_manually(sample_id)
-
-            # Update status based on result
-            if result.get('success', False):
-                sample.inference_status = 'completed'
-                logger.info(f"Sample {sample_id} processed successfully")
-                
-                # Delete the SQS message for this completed job
-                try:
-                    from sqs_processor import delete_message_for_job_id
-                    delete_message_for_job_id(sample.job_id)
-                except Exception as e:
-                    logger.warning(f"Failed to delete SQS message for completed job {sample.job_id}: {e}")
-                
-                success = True
-            else:
-                sample.inference_status = 'failed'
-                logger.error(f"Sample {sample_id} processing failed: {result.get('error', 'Unknown error')}")
-                success = False
-
-            sample.updated_at = datetime.utcnow()
-            session.commit()
-
-            return success
+        if result['success']:
+            logger.info(f"Sample {sample_id} processed successfully")
+        else:
+            logger.error(f"Sample {sample_id} processing failed: {result.get('error', 'Unknown error')}")
+        return result['success']
 
     except Exception as e:
         logger.error(f"Background processing failed for {sample_id}: {e}")
         import traceback
         logger.error(f"Traceback: {traceback.format_exc()}")
-        # Try to update status to failed
         try:
-            if session:
-                from db.models import Sample
-                from datetime import datetime
-                sample = session.query(Sample).filter_by(job_id=sample_id).first()
-                if sample:
-                    sample.inference_status = 'failed'
-                    sample.updated_at = datetime.utcnow()
-                    session.commit()
+            from worker_manual import finish_sample
+            finish_sample(sample_id, 'failed', message_done=False)
         except Exception as db_error:
             logger.error(f"Failed to update sample status: {db_error}")
         return False
-    finally:
-        if session:
-            session.close()
 
 def process_sqs_messages(max_messages=1):
     """Process SQS messages in the background."""
     try:
         logger.info(f"Starting background SQS processing (max {max_messages} messages)")
 
-        # Set up Flask app context
-        from server import create_app
-        app = create_app()
+        app = create_job_app()
         
         with app.app_context():
             # Import here to avoid circular imports
@@ -196,53 +130,9 @@ def main():
         sys.exit(1)
 
 def cleanup_stuck_processing_samples():
-    """Reset all samples that are currently in 'processing' state back to 'pending'."""
-    session = None
-    try:
-        logger.info("Resetting all processing samples to pending...")
-        
-        # Set up Flask app context
-        from server import create_app
-        app = create_app()
-        
-        with app.app_context():
-            # Setup database connection
-            session = setup_database()
-            if not session:
-                logger.error("Failed to setup database connection for cleanup")
-                return 0
-            
-            from db.models import Sample
-            from datetime import datetime
-            
-            # Find all samples currently in processing state
-            processing_samples = session.query(Sample).filter(
-                Sample.inference_status == 'processing'
-            ).all()
-            
-            reset_count = 0
-            for sample in processing_samples:
-                logger.info(f"Resetting sample {sample.job_id} from processing to pending")
-                sample.inference_status = 'pending'
-                sample.updated_at = datetime.utcnow()
-                reset_count += 1
-            
-            if reset_count > 0:
-                session.commit()
-                logger.info(f"Reset {reset_count} processing samples back to pending")
-            else:
-                logger.info("No samples were in processing state")
-            
-            return reset_count
-        
-    except Exception as e:
-        logger.error(f"Error during sample cleanup: {e}")
-        import traceback
-        logger.error(f"Traceback: {traceback.format_exc()}")
-        return 0
-    finally:
-        if session:
-            session.close()
+    """Reset samples stuck in 'processing' back to 'pending'."""
+    from worker_manual import reset_stuck_samples
+    return reset_stuck_samples()
 
 if __name__ == '__main__':
     main()

@@ -11,6 +11,7 @@ services:
       # AWS_ENDPOINT_URL is LocalStack-only; leave it unset in production.
       - AWS_ENDPOINT_URL=${AWS_ENDPOINT_URL}
       - S3_BUCKET_NAME=${S3_BUCKET_NAME}
+      - SECRET_KEY=${SECRET_KEY}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY}
       - ACCESS_TOKEN_EXPIRY=${ACCESS_TOKEN_EXPIRY}
       - ADMIN_EMAIL=${ADMIN_EMAIL}
@@ -19,9 +20,13 @@ services:
       - RECAPTCHA_SECRET=${RECAPTCHA_SECRET}
       - MODEL_API_URL=${MODEL_API_URL}
       - HF_API_KEY=${HF_API_KEY}
-    command: gunicorn --bind 0.0.0.0:8000 --workers 2 server:app
+    # One worker with two threads serves two requests at a time, as two workers did,
+    # but loads the app and its image libraries once. Request limits are counted per
+    # worker, so review them in server.py before changing the worker count.
+    command: gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 2 server:app
     ports:
-      - "${WEB_PORT}:8000"
+      # This machine only: outside traffic must come through nginx (see server.py)
+      - "127.0.0.1:${WEB_PORT}:8000"
     volumes:
       - .:/app
     networks:

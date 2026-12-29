@@ -4,20 +4,12 @@ import json
 import boto3
 import botocore
 import logging
-import time
+from datetime import datetime
+from sqlalchemy import or_, update
+from db.models import QUEUE_RETENTION, Sample, db
 from sqs_processor import get_queue_url
 
 log = logging.getLogger(__name__)
-
-# Cache for queue status to avoid repeated expensive checks
-_queue_status_cache = {}
-_cache_expiry_seconds = 5  # Cache for 5 seconds (increased from 3 for better performance)
-
-def invalidate_queue_cache():
-    """Invalidate the queue status cache to force a fresh check."""
-    global _queue_status_cache
-    _queue_status_cache.clear()
-    log.debug("Queue status cache invalidated")
 
 REGION = os.environ.get("AWS_REGION")
 ENDPOINT = os.environ.get("AWS_ENDPOINT_URL")
@@ -27,118 +19,73 @@ if ENDPOINT:
 else:
     sqs = boto3.client("sqs", region_name=REGION)
 
-def get_all_queued_job_ids():
+def _mark_queued(job_id):
     """
-    Get all job IDs currently in the queue.
-    Returns a set of job_ids.
-    Uses caching to avoid repeated expensive queue scans.
+    Record that a sample is being queued. This is one database update, so when two
+    requests queue the same sample only one of them wins.
+    
+    Returns:
+        bool: False if it is already queued, processing, completed or missing
     """
-    global _queue_status_cache
-    
-    # Check if we have a valid cache
-    cache_key = 'all_job_ids'
-    current_time = time.time()
-    
-    if cache_key in _queue_status_cache:
-        cached_data, cached_time = _queue_status_cache[cache_key]
-        if current_time - cached_time < _cache_expiry_seconds:
-            log.debug(f"Using cached queue status ({current_time - cached_time:.1f}s old)")
-            return cached_data
-    
-    # Cache miss or expired - fetch from queue
-    try:
-        queue_url = get_queue_url()
-        if not queue_url:
-            log.warning("Could not get queue URL")
-            return set()
+    now = datetime.utcnow()
+    result = db.session.execute(
+        update(Sample).where(
+            Sample.job_id == job_id,
+            Sample.inference_status.notin_(['processing', 'completed']),
+            or_(Sample.queued_at.is_(None), Sample.queued_at <= now - QUEUE_RETENTION)
+        ).values(queued_at=now).execution_options(synchronize_session=False)
+    )
+    db.session.commit()
+    return result.rowcount == 1
 
-        job_ids = set()
-        max_iterations = 30  # Reduced from 100 to scan up to 300 messages max
-        iterations = 0
-        
-        while iterations < max_iterations:
-            # Use ReceiveMessage to peek at messages
-            # Note: Even with VisibilityTimeout=0, messages may temporarily disappear
-            response = sqs.receive_message(
-                QueueUrl=queue_url,
-                MaxNumberOfMessages=10,
-                VisibilityTimeout=0,
-                WaitTimeSeconds=0,  # No waiting, return immediately
-                AttributeNames=['All']
-            )
-            
-            messages = response.get('Messages', [])
-            
-            if not messages:
-                break
-                
-            for message in messages:
-                try:
-                    body = json.loads(message.get('Body', '{}'))
-                    job_id = body.get('jobId')
-                    if job_id:
-                        job_ids.add(job_id)
-                except json.JSONDecodeError:
-                    continue
-            
-            iterations += 1
-        
-        # Cache the result
-        _queue_status_cache[cache_key] = (job_ids, current_time)
-        log.info(f"Fetched {len(job_ids)} job IDs from queue (cached for {_cache_expiry_seconds}s)")
-        
-        return job_ids
-        
-    except Exception as e:
-        log.error(f"Error getting queued job IDs: {e}")
-        return set()
+def _clear_queued(*conditions):
+    """Forget the queue mark of the matching samples."""
+    db.session.execute(
+        update(Sample).where(Sample.queued_at.isnot(None), *conditions)
+        .values(queued_at=None).execution_options(synchronize_session=False)
+    )
+    db.session.commit()
 
-def is_job_in_queue(job_id):
-    """
-    Check if a job_id already exists in the SQS queue.
-    Returns True if found, False otherwise.
-    
-    Uses cached queue status to provide consistent results.
-    """
-    try:
-        queued_job_ids = get_all_queued_job_ids()
-        return job_id in queued_job_ids
-    except Exception as e:
-        log.error(f"Error checking for duplicate job_id {job_id}: {e}")
-        # On error, allow queuing to proceed (fail open)
-        return False
+def _undo_mark(job_id):
+    """The message was not sent, so the sample can be queued again."""
+    if job_id:
+        try:
+            _clear_queued(Sample.job_id == job_id)
+        except Exception:
+            db.session.rollback()
+            log.exception(f"Could not clear the queue mark of {job_id}")
 
-def enqueue(payload, check_duplicates=True):
+def enqueue(payload):
     """
-    Enqueue a payload to SQS.
+    Enqueue a sample to SQS, unless it is already queued, processing or completed.
     
     Args:
         payload: Dictionary containing job information (must include 'jobId')
-        check_duplicates: If True, check if job_id already exists in queue before adding
     
     Returns:
         Dictionary with enqueue status and details
     """
+    marked_job_id = None
     try:
         # 1. Validate the payload
-        if not isinstance(payload, dict):
-            raise ValueError("Payload must be a dictionary.")
+        if not isinstance(payload, dict) or not payload.get('jobId'):
+            raise ValueError("Payload must be a dictionary with a jobId.")
 
         queue_url = get_queue_url()
         if not queue_url:
             raise ValueError("Could not get or create SQS queue.")
 
-        # 2. Check for duplicates if requested
-        job_id = payload.get('jobId')
-        if check_duplicates and job_id:
-            if is_job_in_queue(job_id):
-                log.info(f"Job {job_id} already in queue, skipping")
-                return {
-                    "enqueued": False,
-                    "already_queued": True,
-                    "job_id": job_id,
-                    "message": "Job already in queue"
-                }
+        # 2. Skip duplicates
+        job_id = payload['jobId']
+        if not _mark_queued(job_id):
+            log.info(f"Job {job_id} is already queued, processing or completed, skipping")
+            return {
+                "enqueued": False,
+                "already_queued": True,
+                "job_id": job_id,
+                "message": "Sample is already queued, processing or completed"
+            }
+        marked_job_id = job_id
 
         # 3. Send the message to SQS
         resp = sqs.send_message(
@@ -146,10 +93,7 @@ def enqueue(payload, check_duplicates=True):
             MessageBody=json.dumps(payload)
         )
 
-        # 4. Invalidate cache since queue state changed
-        invalidate_queue_cache()
-
-        # 5. Return a successful result
+        # 4. Return a successful result
         return {
             "enqueued": True,
             "already_queued": False,
@@ -158,6 +102,7 @@ def enqueue(payload, check_duplicates=True):
         }
 
     except botocore.exceptions.ClientError as e:
+        _undo_mark(marked_job_id)
         log.exception("AWS ClientError while enqueueing")
         return {
             "error": "aws_client_error",
@@ -170,6 +115,7 @@ def enqueue(payload, check_duplicates=True):
             "details": str(e)
         }
     except Exception as e:
+        _undo_mark(marked_job_id)
         log.exception("Unexpected error while enqueueing")
         return {
             "error": "internal_server_error",
@@ -190,8 +136,8 @@ def clear_queue():
         sqs.purge_queue(QueueUrl=queue_url)
         log.info(f"Successfully purged queue: {queue_url}")
         
-        # Invalidate cache since queue is now empty
-        invalidate_queue_cache()
+        # Nothing is queued any more
+        _clear_queued()
         
         return {
             "cleared": True,

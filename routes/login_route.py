@@ -4,6 +4,7 @@ from db.models import db,User
 from utilities.auth_utility import create_token,send_new_tokens, protected
 from utilities.auth_utility import verify_password,hash_password,verify_recaptcha
 from utilities.logging_utility import ActivityLogger
+from utilities.rate_limit import limit_failed_logins
 JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
 ACCESS_TOKEN_EXPIRY = os.environ.get("ACCESS_TOKEN_EXPIRY")
 
@@ -90,6 +91,7 @@ def register():
 
 
 @login_route_bp.route("/login", methods=["POST"])
+@limit_failed_logins(lambda response: response.status_code in (401, 404))
 def login():
 
     data=request.json

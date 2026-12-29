@@ -1,0 +1,4 @@
+# Keep keys out of the image; docker-compose.yml passes them in
+.env*
+.git
+**/__pycache__

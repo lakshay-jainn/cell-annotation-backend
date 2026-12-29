@@ -1,4 +1,8 @@
 # admin_views.py - Comprehensive admin views for all models
+import os
+import subprocess
+import sys
+import tempfile
 from flask_admin import BaseView, expose, AdminIndexView
 from flask_admin.contrib.sqla import ModelView
 from flask import redirect, url_for, request, flash, render_template, jsonify
@@ -7,6 +11,23 @@ from db.models import (
     db, Sample, User, Patient, SampleAnnotation, PatientAnnotation, 
     UserRole, UserActivityLog
 )
+
+
+def start_background_job(*args):
+    """
+    Start background_processor.py without waiting for it.
+
+    Its output must not go to a pipe: nothing reads it, so the job would freeze
+    once the pipe is full. The job writes its own log file; stderr goes to a file
+    so that a crash at startup is still recorded.
+    """
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'background_processor.py')
+    error_log = os.path.join(tempfile.gettempdir(), 'background_processor.err')
+    with open(error_log, 'ab') as err:
+        return subprocess.Popen(
+            [sys.executable, script_path, *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err
+        )
 
 
 class AuthModelView(ModelView):
@@ -102,7 +123,7 @@ class SampleAdmin(AuthModelView):
     column_searchable_list = ("job_id", "original_filename", "patient_id")
     column_filters = ("inference_status", "node_station", "needle_size", "sample_type", "microscope", "stain", "created_at")
     column_sortable_list = ("created_at", "updated_at", "inference_status")
-    form_excluded_columns = ("sample_annotations", "uploader")
+    form_excluded_columns = ("sample_annotations", "uploader", "queued_at")
     
     # Add custom columns
     column_formatters = {
@@ -259,15 +280,6 @@ class ModelProcessingView(BaseView):
             Sample.inference_status == 'completed'
         ).order_by(Sample.updated_at.desc()).limit(10).all()
         
-        # Check queue status for pending samples on initial load
-        from utilities.enqueue_utility import is_job_in_queue
-        for sample in pending_samples:
-            try:
-                sample.in_queue = is_job_in_queue(sample.job_id)
-            except Exception as e:
-                print(f"Error checking queue for {sample.job_id}: {e}")
-                sample.in_queue = False
-        
         # Set display status and generate presigned URLs for all samples
         for sample in pending_samples + processing_samples + completed_samples:
             sample.display_status = sample.inference_status
@@ -344,28 +356,19 @@ class ModelProcessingView(BaseView):
                 flash(f'Sample {sample_id} not found', 'error')
                 return redirect(url_for('modelprocessing.index'))
 
-        # Immediately update sample to processing state
-        from datetime import datetime
-        sample.inference_status = 'processing'
-        sample.updated_at = datetime.utcnow()
-        db.session.commit()
-
-        # Process sample in background using subprocess
-        import subprocess
-        import sys
-        import os
+        # Claim the sample, so that it cannot be processed twice
+        from worker_manual import claim_sample, finish_sample
+        outcome = claim_sample(sample_id)
+        if outcome != 'claimed':
+            message = f'Sample {sample_id} is already {outcome}'
+            if request.headers.get('Content-Type') == 'application/json':
+                return jsonify({'status': 'error', 'message': message})
+            flash(message, 'error')
+            return redirect(url_for('modelprocessing.index'))
 
         try:
             # Start background process
-            script_path = os.path.join(os.path.dirname(__file__), 'background_processor.py')
-            process = subprocess.Popen([
-                sys.executable, script_path, 'sample', sample_id
-            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-            # Update status to processing immediately
-            sample.inference_status = 'processing'
-            sample.updated_at = datetime.utcnow()
-            db.session.commit()
+            process = start_background_job('sample', sample_id)
 
             flash(f'Sample {sample.job_id} processing started in background (PID: {process.pid})', 'success')
             
@@ -378,8 +381,7 @@ class ModelProcessingView(BaseView):
 
         except Exception as e:
             print(f"Background processing failed for {sample_id}: {e}")
-            sample.inference_status = 'failed'
-            db.session.commit()
+            finish_sample(sample_id, 'failed', message_done=False)
             
             # Check if request is AJAX
             if request.headers.get('Content-Type') == 'application/json':
@@ -402,18 +404,12 @@ class ModelProcessingView(BaseView):
             return redirect(url_for("admin_login"))
 
         # Process SQS messages in background using subprocess
-        import subprocess
-        import sys
-        import os
 
         max_messages = 1  # Process one message at a time to avoid blocking
 
         try:
             # Start background process
-            script_path = os.path.join(os.path.dirname(__file__), 'background_processor.py')
-            process = subprocess.Popen([
-                sys.executable, script_path, 'sqs', str(max_messages)
-            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process = start_background_job('sqs', str(max_messages))
 
             # Check if request is AJAX
             if request.headers.get('Content-Type') == 'application/json':
@@ -471,16 +467,6 @@ class ModelProcessingView(BaseView):
                 Sample.inference_status == 'completed'
             ).order_by(Sample.updated_at.desc()).limit(10).all()
 
-            # Check queue status for pending samples
-            from utilities.enqueue_utility import is_job_in_queue
-            queue_status = {}
-            for sample in pending_samples:
-                try:
-                    queue_status[sample.job_id] = is_job_in_queue(sample.job_id)
-                except Exception as e:
-                    print(f"Error checking queue for {sample.job_id}: {e}")
-                    queue_status[sample.job_id] = False
-
             # Convert to dictionaries for JSON response with complete data
             def sample_to_dict(sample):
                 sample_dict = {
@@ -496,7 +482,7 @@ class ModelProcessingView(BaseView):
                 }
                 # Add queue status for pending samples
                 if sample.inference_status == 'pending':
-                    sample_dict['in_queue'] = queue_status.get(sample.job_id, False)
+                    sample_dict['in_queue'] = sample.in_queue
                 return sample_dict
 
             return jsonify({
@@ -545,17 +531,17 @@ class ModelProcessingView(BaseView):
         }
         
         try:
-            enqueue_result = enqueue(payload, check_duplicates=True)
+            enqueue_result = enqueue(payload)
             if enqueue_result.get('already_queued'):
                 return jsonify({
                     'status': 'info',
-                    'message': f'Sample {sample.job_id[:8]}... is already in queue',
+                    'message': f'Sample {sample_id[:8]}... is already queued, processing or completed',
                     'already_queued': True
                 })
             elif enqueue_result.get('enqueued'):
                 return jsonify({
                     'status': 'success',
-                    'message': f'Sample {sample.job_id[:8]}... queued successfully'
+                    'message': f'Sample {sample_id[:8]}... queued successfully'
                 })
             else:
                 return jsonify({
@@ -577,7 +563,9 @@ class ModelProcessingView(BaseView):
             return jsonify({'status': 'error', 'message': 'Unauthorized'}), 401
 
         # Get all pending samples
-        pending_samples = db.session.query(Sample).filter_by(inference_status='pending').all()
+        pending_samples = db.session.query(
+            Sample.job_id, Sample.s3_object_key
+        ).filter_by(inference_status='pending').all()
         
         if not pending_samples:
             return jsonify({
@@ -604,7 +592,7 @@ class ModelProcessingView(BaseView):
             }
             
             try:
-                enqueue_result = enqueue(payload, check_duplicates=True)
+                enqueue_result = enqueue(payload)
                 if enqueue_result.get('already_queued'):
                     skipped_count += 1
                 elif enqueue_result.get('enqueued'):
@@ -617,7 +605,7 @@ class ModelProcessingView(BaseView):
         
         message = f'Queued {queued_count} samples'
         if skipped_count > 0:
-            message += f', {skipped_count} already in queue'
+            message += f', {skipped_count} already queued'
         if failed_count > 0:
             message += f', {failed_count} failed'
             
@@ -666,22 +654,15 @@ class ModelProcessingView(BaseView):
         if not (current_user.is_authenticated and current_user.role == UserRole.ADMIN):
             return jsonify({'status': 'error', 'message': 'Unauthorized'}), 401
 
-        from utilities.enqueue_utility import is_job_in_queue
-        
         data = request.get_json() or {}
         sample_ids = data.get('sample_ids', [])
         
         if not sample_ids:
             return jsonify({'status': 'error', 'message': 'No sample IDs provided'}), 400
         
-        # Check each sample
-        queue_status = {}
-        for sample_id in sample_ids:
-            try:
-                queue_status[sample_id] = is_job_in_queue(sample_id)
-            except Exception as e:
-                print(f"Error checking queue status for {sample_id}: {e}")
-                queue_status[sample_id] = False
+        samples = db.session.query(Sample).filter(Sample.job_id.in_(sample_ids)).all()
+        in_queue = {sample.job_id for sample in samples if sample.in_queue}
+        queue_status = {sample_id: sample_id in in_queue for sample_id in sample_ids}
         
         return jsonify({
             'status': 'success',

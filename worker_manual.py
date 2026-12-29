@@ -9,10 +9,12 @@ import logging
 import requests
 import boto3
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from db.models import Sample
-from sqlalchemy import create_engine
+from sqlalchemy import and_, create_engine, or_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 # Setup logging
@@ -25,6 +27,9 @@ ENDPOINT = os.environ.get("AWS_ENDPOINT_URL")
 S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME")
 MODEL_API_URL = os.environ.get("MODEL_API_URL")
 HF_API_KEY = os.environ.get("HF_API_KEY")
+# A sample still 'processing' after this long is treated as stuck, and another job may
+# take it over. Keep it longer than the slowest single job.
+STUCK_AFTER_MINUTES = int(os.environ.get("STUCK_AFTER_MINUTES", "15"))
 
 boto_conf = Config(retries={"max_attempts": 4, "mode": "standard"})
 
@@ -89,108 +94,176 @@ def call_model_api(local_image_path):
         log.error("Model API call failed. Error: %s", e)
         raise
 
-def process_sample_manually(sample_id):
+def claim_sample(sample_id):
     """
-    Process a single sample manually (called from admin interface).
+    Mark a sample 'processing' if it is free to process. This is one database update,
+    so when several jobs try at once only one of them wins.
+
+    Returns:
+        str: 'claimed', 'completed' (already has a result), 'processing' (another job
+        has it) or 'missing'
+    """
+    now = datetime.utcnow()
+    cutoff = now - timedelta(minutes=STUCK_AFTER_MINUTES)
+    with SessionLocal() as session:
+        claimed = session.query(Sample).filter(
+            Sample.job_id == sample_id,
+            or_(
+                Sample.inference_status.notin_(['processing', 'completed']),
+                and_(Sample.inference_status == 'processing', Sample.updated_at < cutoff)
+            )
+        ).update(
+            {'inference_status': 'processing', 'updated_at': now},
+            synchronize_session=False
+        )
+        session.commit()
+        if claimed:
+            return 'claimed'
+        status = session.query(Sample.inference_status).filter_by(job_id=sample_id).scalar()
+    if status is None:
+        return 'missing'
+    # Any other status means it changed just now, so treat it as taken
+    return 'completed' if status == 'completed' else 'processing'
+
+def finish_sample(sample_id, status, s3_inference_key=None, message_done=True):
+    """
+    Save a job's outcome in its own short session.
+    Tries once more if the database connection was dropped.
+
+    Args:
+        status: 'completed' or 'failed'. 'failed' never replaces 'completed', in case
+            another job took over and finished first.
+        message_done: False if the queue message is kept for a retry
+    """
+    values = {'inference_status': status, 'updated_at': datetime.utcnow()}
+    if s3_inference_key:
+        values['s3_inference_key'] = s3_inference_key
+    if message_done:
+        values['queued_at'] = None
+    for attempt in (1, 2):
+        try:
+            with SessionLocal() as session:
+                query = session.query(Sample).filter(Sample.job_id == sample_id)
+                if status != 'completed':
+                    query = query.filter(Sample.inference_status != 'completed')
+                query.update(values, synchronize_session=False)
+                session.commit()
+                return
+        except OperationalError as e:
+            if attempt == 2:
+                raise
+            log.warning(f"Database connection failed while saving sample {sample_id}, retrying: {e}")
+
+def reset_stuck_samples(older_than_minutes=STUCK_AFTER_MINUTES):
+    """
+    Set samples that have been 'processing' for too long back to 'pending'.
+
+    Returns:
+        int: Number of samples reset
+    """
+    now = datetime.utcnow()
+    cutoff = now - timedelta(minutes=older_than_minutes)
+    with SessionLocal() as session:
+        count = session.query(Sample).filter(
+            Sample.inference_status == 'processing',
+            or_(Sample.updated_at.is_(None), Sample.updated_at < cutoff)
+        ).update(
+            {'inference_status': 'pending', 'updated_at': now},
+            synchronize_session=False
+        )
+        session.commit()
+    return count
+
+def _is_missing_object(exc):
+    """True if S3 said the object does not exist, so a retry cannot succeed."""
+    return (
+        isinstance(exc, ClientError)
+        and exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound")
+    )
+
+def process_sample_manually(sample_id, claimed=False):
+    """
+    Process a single sample (called from the admin interface and the SQS run).
+    A sample that is already completed, or that another job is processing, is skipped.
+
+    No database session is open during the S3 and model calls: the database
+    closes connections that sit idle.
     
     Args:
         sample_id (str): Job ID (primary key) of the sample to process
+        claimed (bool): True if the caller has already claimed the sample
         
     Returns:
-        dict: Processing result with success status and details
+        dict: Result with 'success'. Otherwise it also has 'error', 'permanent' (the
+        queue message is of no more use) and, for a duplicate, 'skipped'.
     """
     temp_image_path = None
     temp_csv_path = None
     
     try:
-        # Get sample from database using SessionLocal
+        if not claimed:
+            outcome = claim_sample(sample_id)
+            if outcome == 'missing':
+                return {"success": False, "permanent": True, "error": f"Sample {sample_id} not found"}
+            if outcome != 'claimed':
+                log.info(f"Skipping sample {sample_id}: already {outcome}")
+                return {
+                    "success": False,
+                    "skipped": True,
+                    # Keep the message of a job in progress, in case that job crashes
+                    "permanent": outcome == 'completed',
+                    "error": f"Sample {sample_id} is already {outcome}"
+                }
+            claimed = True
+        
         with SessionLocal() as session:
-            # Use filter_by since job_id is the primary key but session.get expects the actual column name
-            sample = session.query(Sample).filter_by(job_id=sample_id).first()
-            if not sample:
-                return {"success": False, "error": f"Sample {sample_id} not found"}
-            
-            if not sample.s3_object_key:
-                return {"success": False, "error": f"Sample {sample.job_id} has no S3 object key"}
-            
-            log.info(f"Starting manual processing of sample {sample.job_id}")
-            
-            # Update status to processing (only if not already processing)
-            if sample.inference_status != 'processing':
-                sample.inference_status = 'processing'
-                sample.updated_at = datetime.utcnow()
-                session.commit()
-                log.info(f"Updated sample {sample.job_id} status to 'processing'")
-            else:
-                log.info(f"Sample {sample.job_id} already in 'processing' status")
-            
-            # Get the S3 key and job directory
-            s3_key = sample.s3_object_key
-            job_dir = os.path.dirname(s3_key)
-            job_id = sample.job_id
-            
-            # Download image from S3 to temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as temp_img:
-                temp_image_path = temp_img.name
-            
-            download_from_s3(S3_BUCKET_NAME, s3_key, temp_image_path)
-            log.info(f"Downloaded image from S3: {s3_key}")
-            
-            # Call model API
-            csv_content = call_model_api(temp_image_path)
-            
-            # Save CSV content to temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as temp_csv:
-                temp_csv_path = temp_csv.name
-                temp_csv.write(csv_content)
-            
-            # Upload CSV result to S3
-            csv_key = f"{job_dir}/results.csv"
-            upload_to_s3(S3_BUCKET_NAME, temp_csv_path, csv_key)
-            
-            # Update sample with success 
-            sample.inference_status = 'completed'
-            sample.s3_inference_key = csv_key
-            sample.updated_at = datetime.utcnow()
-            session.commit()
-            
-            # Delete the SQS message for this completed job
-            try:
-                from sqs_processor import delete_message_for_job_id
-                delete_message_for_job_id(sample.job_id)
-            except Exception as e:
-                log.warning(f"Failed to delete SQS message for completed job {sample.job_id}: {e}")
-            
-            log.info(f"Successfully processed sample {sample.job_id}")
-            return {
-                "success": True, 
-                "message": f"Sample {sample.job_id} processed successfully",
-                "inference_key": csv_key
-            }
-            
+            s3_key = session.query(Sample.s3_object_key).filter_by(job_id=sample_id).scalar()
+        
+        if not s3_key:
+            finish_sample(sample_id, 'failed')
+            return {"success": False, "permanent": True, "error": f"Sample {sample_id} has no S3 object key"}
+        
+        log.info(f"Starting manual processing of sample {sample_id}")
+        
+        # Download image from S3 to temporary file
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as temp_img:
+            temp_image_path = temp_img.name
+        
+        download_from_s3(S3_BUCKET_NAME, s3_key, temp_image_path)
+        
+        # Call model API
+        csv_content = call_model_api(temp_image_path)
+        
+        # Save CSV content to temporary file
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as temp_csv:
+            temp_csv_path = temp_csv.name
+            temp_csv.write(csv_content)
+        
+        # Upload CSV result to S3
+        csv_key = f"{os.path.dirname(s3_key)}/results.csv"
+        upload_to_s3(S3_BUCKET_NAME, temp_csv_path, csv_key)
+        
+        finish_sample(sample_id, 'completed', csv_key)
+        
+        log.info(f"Successfully processed sample {sample_id}")
+        return {
+            "success": True, 
+            "message": f"Sample {sample_id} processed successfully",
+            "inference_key": csv_key
+        }
+        
     except Exception as e:
         log.error(f"Error in manual processing of sample {sample_id}: {e}")
+        permanent = _is_missing_object(e)
         
-        # Update sample status to failed (False = failed/incomplete)
-        try:
-            with SessionLocal() as session:
-                sample = session.get(Sample, sample_id)
-                if sample:
-                    sample.inference_status = 'failed'
-                    sample.updated_at = datetime.utcnow()
-                    session.commit()
-                    
-                    # Delete the SQS message for this failed job to prevent reprocessing
-                    try:
-                        from sqs_processor import delete_message_for_job_id
-                        delete_message_for_job_id(sample.job_id)
-                        log.info(f"Deleted SQS message for failed job {sample.job_id}")
-                    except Exception as sqs_error:
-                        log.warning(f"Failed to delete SQS message for failed job {sample.job_id}: {sqs_error}")
-        except Exception as db_error:
-            log.error(f"Failed to update sample status to failed: {db_error}")
+        # A sample this job never claimed keeps its status
+        if claimed:
+            try:
+                finish_sample(sample_id, 'failed', message_done=permanent)
+            except Exception as db_error:
+                log.error(f"Failed to update sample status to failed: {db_error}")
         
-        return {"success": False, "error": str(e)}
+        return {"success": False, "permanent": permanent, "error": str(e)}
         
     finally:
         # Clean up temporary files

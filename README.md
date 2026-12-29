@@ -160,7 +160,7 @@ myapp/
 ### System Health
 
 - `GET /health` - API health check
-- `GET /health/background-processes` - Background job status
+- `GET /health/background-processes` - Background job status (admin login required)
 
 ## 🔧 Admin Interface (`/admin/`)
 
@@ -239,7 +239,7 @@ localstack:
 
 # Flask Web Application
 web:
-  - Gunicorn WSGI server (2 workers)
+  - Gunicorn WSGI server (1 worker, 2 threads)
   - Environment-based configuration
   - Volume mounting for development
   - Network isolation and service linking
@@ -258,7 +258,9 @@ S3_BUCKET_NAME=cell-annotation-bucket
 SQS_QUEUE_URL=http://localstack:4566/queue/processing
 
 # Authentication
-JWT_SECRET_KEY=your-secret-key
+# Two different long random values: python -c "import secrets; print(secrets.token_hex(32))"
+SECRET_KEY=your-flask-secret-key
+JWT_SECRET_KEY=your-jwt-secret-key
 ACCESS_TOKEN_EXPIRY=3600
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=secure-password
@@ -312,7 +314,7 @@ RECAPTCHA_SECRET=your-recaptcha-secret
 
 ```bash
 cd d:\cell_annotation_BE\myapp
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 ```
 
 ### 2. **Environment Setup**
@@ -344,7 +346,7 @@ docker-compose up --build
 
 ### Health Endpoints
 
-- `/health/background-processes` - Background job status
+- `/health/background-processes` - Background job status (admin login required)
 - `/admin/modelprocessing/status-api` - Processing queue status
 - Built-in Flask-Admin monitoring dashboard
 

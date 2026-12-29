@@ -1,6 +1,6 @@
 # models.py
 from flask_sqlalchemy import SQLAlchemy
-from datetime import datetime
+from datetime import datetime, timedelta
 import uuid
 import enum 
 from flask_login import UserMixin
@@ -184,6 +184,11 @@ class User(UserMixin,db.Model):
     def __repr__(self):
         return f"<User {self.id} {self.email}>"
 
+# SQS drops a message after this long, so an older queued_at no longer counts.
+# Keep it equal to the queue's message retention period.
+QUEUE_RETENTION = timedelta(days=4)
+
+
 class Sample(db.Model):
     __tablename__ = "samples"
 
@@ -211,6 +216,9 @@ class Sample(db.Model):
     # Processing status: 'pending', 'processing', 'completed', 'failed'
     inference_status = db.Column(db.String(16), default='pending', nullable=False)
 
+    # When the sample's queue message was sent; empty when it has none
+    queued_at = db.Column(db.DateTime, nullable=True)
+
     # patient relationship
     patient = db.relationship("Patient", back_populates="samples")
     
@@ -228,6 +236,11 @@ class Sample(db.Model):
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    @property
+    def in_queue(self):
+        """True if a message for this sample should still be in the queue."""
+        return self.queued_at is not None and self.queued_at > datetime.utcnow() - QUEUE_RETENTION
 
     @hybrid_property
     def annotation_status(self):

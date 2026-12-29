@@ -117,7 +117,7 @@ def upload_report(decoded_token):
             status="error",
             metadata={"s3_key": s3_object_key, "error": str(e)}
         )
-        return jsonify({"message": "S3 upload failed", "details": str(e)}), 500
+        return jsonify({"message": "The file could not be saved. Please try again."}), 500
 
     patient.pulmonologist_report_s3_key = s3_object_key
     try:

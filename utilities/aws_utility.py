@@ -2,7 +2,7 @@ import boto3
 import os
 import botocore
 import logging
-from flask import current_app,jsonify
+from flask import current_app
 log = logging.getLogger(__name__)
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 ENDPOINT = os.environ.get("AWS_ENDPOINT_URL")
@@ -101,22 +101,11 @@ if S3_BUCKET_NAME:
     initialize_s3_bucket()
 
 def upload_to_s3(bucket, Fileobj, key):
+    """Upload a file. Raises if S3 does not take it, so callers must not save a record of it."""
+    Fileobj.stream.seek(0)
+    s3_client.upload_fileobj(Fileobj.stream, bucket, key)
+    current_app.logger.info(f"Uploaded to s3://{bucket}/{key}")
 
-    try:
-        # ensure stream at start
-        try:
-            Fileobj.stream.seek(0)
-        except Exception:
-            pass
-        s3_client.upload_fileobj(Fileobj.stream, bucket, key)
-        current_app.logger.info(f"Uploaded to s3://{bucket}/{key}")
-    except botocore.exceptions.ClientError as e:
-        current_app.logger.exception("S3 upload failed")
-        return jsonify({"message": "S3 upload failed", "details": str(e)}), 500
-    except Exception as e:
-        current_app.logger.exception("S3 upload failed (unknown)")
-        return jsonify({"message": "S3 upload failed", "details": str(e)}), 500
-    
 
 def get_presigned_url(bucket, key, expires=300):
     url = s3_client.generate_presigned_url(
